@@ -1,6 +1,22 @@
 import { env } from './config/config.js';
+import { connectDB } from './config/db.js';
 import app from './app.js';
 
-app.listen(env.PORT, () => {
-  console.log(`Servidor activo en el puerto ${env.PORT}`);
-});
+const start = async () => {
+  try {
+    await connectDB();
+  } catch (error) {
+    console.error('No se pudo conectar a MongoDB:', error.message);
+    process.exit(1);
+  }
+
+  app.listen(env.PORT, (error) => {
+    if (error) {
+      console.error('No se pudo abrir el puerto:', error.message);
+      process.exit(1);
+    }
+    console.log(`Servidor activo en el puerto ${env.PORT}`);
+  });
+};
+
+start();
