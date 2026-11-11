@@ -3,6 +3,11 @@ import { connectDB } from './config/db.js';
 import app from './app.js';
 
 const start = async () => {
+  if (!env.JWT_SECRET) {
+    console.error('Falta JWT_SECRET en el archivo .env');
+    process.exit(1);
+  }
+
   try {
     await connectDB();
   } catch (error) {

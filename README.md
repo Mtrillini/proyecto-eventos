@@ -14,8 +14,9 @@ Cursos y workshops. Los roles previstos son:
 
 - Pre-entrega 1: base arquitectónica por capas.
 - Pre-entrega 2: registro seguro de usuarios (`POST /api/sessions/register`) con validación, email normalizado, contraseña hasheada con bcrypt y persistencia en MongoDB.
+- Pre-entrega 3/4: login con JWT en cookie `currentUser` (HttpOnly), `current` y `logout`. Toda la autenticación pasa por estrategias de **Passport.js** centralizadas en `src/config/passport.config.js`.
 
-Login, JWT, `current`, roles y autorización llegan en las próximas entregas.
+La autorización por roles y la protección de rutas sensibles llegan en las próximas entregas.
 
 ## Tecnologías
 
@@ -23,6 +24,8 @@ Login, JWT, `current`, roles y autorización llegan en las próximas entregas.
 - Express 5
 - MongoDB Atlas y Mongoose
 - bcrypt
+- Passport.js (`passport-local`, `passport-jwt`)
+- jsonwebtoken y cookie-parser
 - dotenv
 - Módulos ESM (`import` / `export`)
 
@@ -49,7 +52,8 @@ En PowerShell: `Copy-Item .env.example .env`
 | `PORT` | Puerto del servidor | `3000` |
 | `NODE_ENV` | Entorno de ejecución | `development` |
 | `MONGO_URL` | URL de conexión a MongoDB Atlas (**obligatoria**: el servidor no arranca sin ella) | sin valor |
-| `JWT_SECRET` | Secreto para firmar tokens (se usa en la próxima entrega) | sin valor |
+| `JWT_SECRET` | Secreto para firmar y verificar los JWT (**obligatoria**: el servidor no arranca sin ella). Usá un valor largo y aleatorio | sin valor |
+| `JWT_EXPIRES_IN` | Duración del token (formato de `jsonwebtoken`, ej. `1h`) | `1h` |
 | `BCRYPT_SALT_ROUNDS` | Costo del hash de bcrypt | `10` |
 
 El archivo `.env` no se versiona.
@@ -86,7 +90,8 @@ proyecto-eventos/
 │   ├── server.js                   # conecta a MongoDB y levanta el servidor
 │   ├── config/
 │   │   ├── config.js               # carga dotenv y expone las variables
-│   │   └── db.js                   # conexión a MongoDB
+│   │   ├── db.js                   # conexión a MongoDB
+│   │   └── passport.config.js      # estrategias 'register', 'login' y 'current'
 │   ├── routes/
 │   │   ├── index.js                # router principal montado en /api
 │   │   ├── health.router.js
@@ -106,6 +111,7 @@ proyecto-eventos/
 │   │   ├── User.js
 │   │   └── Event.js
 │   ├── middlewares/
+│   │   └── authenticate.js         # envuelve passport.authenticate con respuestas JSON
 │   └── utils/
 │       ├── hash.js                 # helper reutilizable de bcrypt
 │       └── httpError.js            # error con status HTTP
@@ -121,9 +127,57 @@ proyecto-eventos/
 |---|---|---|---|
 | GET | `/api/health` | Estado del servidor | `200` |
 | GET | `/api/events` | Lista de eventos (vacía por ahora) | `200` |
-| POST | `/api/sessions/register` | Registro de usuario | `201`, `400`, `409` |
-| POST | `/api/sessions/login` | Inicio de sesión | `501` no implementado |
-| GET | `/api/sessions/current` | Usuario actual | `501` no implementado |
+| POST | `/api/sessions/register` | Registro de usuario (estrategia `register`) | `201`, `400`, `409` |
+| POST | `/api/sessions/login` | Inicio de sesión (estrategia `login`), setea cookie `currentUser` | `200`, `401` |
+| GET | `/api/sessions/current` | Usuario actual (estrategia `current`) | `200`, `401` |
+| POST | `/api/sessions/logout` | Elimina la cookie `currentUser` (sin Passport) | `200` |
+
+## Autenticación con Passport.js
+
+Toda la lógica de autenticación vive en estrategias de Passport definidas en `src/config/passport.config.js`. `app.js` solo ejecuta `initializePassport()` y `passport.initialize()`, y las rutas delegan con `passport.authenticate(...)` (a través de `src/middlewares/authenticate.js`, con `session: false`).
+
+| Estrategia | Tipo | Qué hace |
+|---|---|---|
+| `register` | `passport-local` | Valida campos, normaliza el email, controla unicidad, hashea con bcrypt y asigna rol `user` (reutiliza `sessions.service`) |
+| `login` | `passport-local` | Valida email y contraseña contra la base. **No genera el JWT**: eso lo hace el controller |
+| `current` | `passport-jwt` | Lee el JWT desde la cookie `currentUser`, lo verifica con `JWT_SECRET` y deja `{ id, email, role }` en `req.user` |
+
+Tras un login exitoso, el **controller** firma el JWT (`{ id, email, role }`, sin password) y setea la cookie `currentUser` con `httpOnly: true`, `sameSite: 'strict'` y `secure` en producción.
+
+### Preparado para providers externos
+
+`passport.config.js` registra las estrategias desde un objeto `strategies`. Para sumar Google, GitHub u otro provider alcanza con instalar su estrategia (por ejemplo `passport-google-oauth20` o `passport-github2`), agregar una entrada en ese objeto y una ruta que use `authenticate('<nombre>')`. **No hace falta tocar `app.js`.**
+
+### Contrato de login, current y logout
+
+`POST /api/sessions/login` con `{ "email": "ana@mail.com", "password": "Secreta123" }`:
+
+```json
+{ "status": "success", "message": "Login correcto" }
+```
+
+Credenciales inválidas (email inexistente, contraseña incorrecta o faltante) → `401`:
+
+```json
+{ "status": "error", "message": "Credenciales inválidas" }
+```
+
+`GET /api/sessions/current` con la cookie → `200`:
+
+```json
+{ "status": "success", "payload": { "id": "665f2a...", "email": "ana@mail.com", "role": "user" } }
+```
+
+Sin cookie, con token vencido o manipulado → `401` `{ "status": "error", "message": "No autorizado" }`.
+
+`POST /api/sessions/logout` → `200` `{ "status": "success", "message": "Logout correcto" }` y borra la cookie.
+
+### Casos probados
+
+1. Registro → login → `/current` (`200`) → logout → `/current` (`401`).
+2. Registro con email duplicado (`409`).
+3. Login con credenciales inválidas (`401`, mensaje genérico).
+4. `/current` sin cookie o con token manipulado (`401`).
 
 ## Registro de usuarios: `POST /api/sessions/register`
 
