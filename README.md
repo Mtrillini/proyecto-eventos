@@ -15,8 +15,7 @@ Cursos y workshops. Los roles previstos son:
 - Pre-entrega 1: base arquitectónica por capas.
 - Pre-entrega 2: registro seguro de usuarios (`POST /api/sessions/register`) con validación, email normalizado, contraseña hasheada con bcrypt y persistencia en MongoDB.
 - Pre-entrega 3/4: login con JWT en cookie `currentUser` (HttpOnly), `current` y `logout`. Toda la autenticación pasa por estrategias de **Passport.js** centralizadas en `src/config/passport.config.js`.
-
-La autorización por roles y la protección de rutas sensibles llegan en las próximas entregas.
+- Pre-entrega 5: autorización por roles con middlewares reutilizables, CRUD de eventos protegido, validación de propiedad de eventos y rutas administrativas de usuarios.
 
 ## Tecnologías
 
@@ -91,27 +90,36 @@ proyecto-eventos/
 │   ├── config/
 │   │   ├── config.js               # carga dotenv y expone las variables
 │   │   ├── db.js                   # conexión a MongoDB
-│   │   └── passport.config.js      # estrategias 'register', 'login' y 'current'
+│   │   ├── passport.config.js      # estrategias 'register', 'login' y 'current'
+│   │   └── roles.js                # constantes de roles (user, organizer, admin)
 │   ├── routes/
 │   │   ├── index.js                # router principal montado en /api
 │   │   ├── health.router.js
 │   │   ├── events.router.js
-│   │   └── sessions.router.js
+│   │   ├── sessions.router.js
+│   │   └── users.router.js         # rutas administrativas (solo admin)
 │   ├── controllers/
 │   │   ├── health.controller.js
 │   │   ├── events.controller.js
-│   │   └── sessions.controller.js
+│   │   ├── sessions.controller.js
+│   │   └── users.controller.js
 │   ├── services/
-│   │   └── sessions.service.js
+│   │   ├── events.service.js       # validaciones de eventos y propiedad del recurso
+│   │   ├── sessions.service.js
+│   │   └── users.service.js
 │   ├── repositories/
+│   │   ├── events.repository.js
 │   │   └── users.repository.js
 │   ├── dao/
+│   │   ├── events.dao.js
 │   │   └── users.dao.js
 │   ├── models/
 │   │   ├── User.js
 │   │   └── Event.js
 │   ├── middlewares/
-│   │   └── authenticate.js         # envuelve passport.authenticate con respuestas JSON
+│   │   ├── authenticate.js         # envuelve passport.authenticate con respuestas JSON
+│   │   ├── auth.middleware.js      # requireAuth: valida el JWT de la cookie → 401
+│   │   └── authorize.middleware.js # authorize(...roles): compara el rol → 403
 │   └── utils/
 │       ├── hash.js                 # helper reutilizable de bcrypt
 │       └── httpError.js            # error con status HTTP
@@ -123,14 +131,19 @@ proyecto-eventos/
 
 ## Rutas disponibles
 
-| Método | Ruta | Descripción | Respuestas |
-|---|---|---|---|
-| GET | `/api/health` | Estado del servidor | `200` |
-| GET | `/api/events` | Lista de eventos (vacía por ahora) | `200` |
-| POST | `/api/sessions/register` | Registro de usuario (estrategia `register`) | `201`, `400`, `409` |
-| POST | `/api/sessions/login` | Inicio de sesión (estrategia `login`), setea cookie `currentUser` | `200`, `401` |
-| GET | `/api/sessions/current` | Usuario actual (estrategia `current`) | `200`, `401` |
-| POST | `/api/sessions/logout` | Elimina la cookie `currentUser` (sin Passport) | `200` |
+| Método | Ruta | Acceso | Descripción | Respuestas |
+|---|---|---|---|---|
+| GET | `/api/health` | Público | Estado del servidor | `200` |
+| POST | `/api/sessions/register` | Público | Registro de usuario (siempre con rol `user`) | `201`, `400`, `409` |
+| POST | `/api/sessions/login` | Público | Inicio de sesión, setea cookie `currentUser` | `200`, `401` |
+| POST | `/api/sessions/logout` | Público | Elimina la cookie `currentUser` | `200` |
+| GET | `/api/sessions/current` | Autenticado | Usuario actual | `200`, `401` |
+| GET | `/api/events` | Público | Eventos publicados (no cancelados) | `200` |
+| POST | `/api/events` | organizer, admin | Crea un evento; el organizador es el usuario logueado | `201`, `400`, `401`, `403` |
+| PUT | `/api/events/:id` | organizer (propios), admin (todos) | Modifica un evento | `200`, `400`, `401`, `403`, `404` |
+| PATCH | `/api/events/:id/cancel` | organizer (propios), admin (todos) | Cancela un evento | `200`, `400`, `401`, `403`, `404` |
+| GET | `/api/users` | admin | Lista todos los usuarios (sin password) | `200`, `401`, `403` |
+| PATCH | `/api/users/:id/role` | admin | Cambia el rol de un usuario | `200`, `400`, `401`, `403`, `404` |
 
 ## Autenticación con Passport.js
 
@@ -168,7 +181,7 @@ Credenciales inválidas (email inexistente, contraseña incorrecta o faltante) �
 { "status": "success", "payload": { "id": "665f2a...", "email": "ana@mail.com", "role": "user" } }
 ```
 
-Sin cookie, con token vencido o manipulado → `401` `{ "status": "error", "message": "No autorizado" }`.
+Sin cookie, con token vencido o manipulado → `401` `{ "status": "error", "message": "No autenticado" }`.
 
 `POST /api/sessions/logout` → `200` `{ "status": "success", "message": "Logout correcto" }` y borra la cookie.
 
@@ -178,6 +191,102 @@ Sin cookie, con token vencido o manipulado → `401` `{ "status": "error", "mess
 2. Registro con email duplicado (`409`).
 3. Login con credenciales inválidas (`401`, mensaje genérico).
 4. `/current` sin cookie o con token manipulado (`401`).
+
+## Roles y autorización
+
+### Roles
+
+| Rol | Representa | Cómo se obtiene |
+|---|---|---|
+| `user` | Estudiante que consulta cursos (y en próximas entregas se inscribe) | Por defecto al registrarse |
+| `organizer` | Instructor u organización que publica cursos | Lo asigna un admin con `PATCH /api/users/:id/role` |
+| `admin` | Gestión general del sistema | Ver *Crear el primer admin* |
+
+El registro público **no permite** elegir rol: `role` se ignora en el body y todos los usuarios nuevos quedan como `user`. Los roles están definidos una sola vez en `src/config/roles.js` y se usan tanto en el modelo como en las rutas.
+
+### Matriz de permisos
+
+| Acción | user | organizer | admin |
+|---|:---:|:---:|:---:|
+| Consultar eventos publicados | ✅ | ✅ | ✅ |
+| Crear eventos | ❌ | ✅ | ✅ |
+| Modificar/cancelar eventos propios | ❌ | ✅ | ✅ |
+| Modificar/cancelar cualquier evento | ❌ | ❌ | ✅ |
+| Ver todos los usuarios | ❌ | ❌ | ✅ |
+| Cambiar el rol de un usuario | ❌ | ❌ | ✅ |
+
+### Middlewares
+
+Cada ruta privada encadena dos middlewares, en este orden:
+
+```js
+router.post('/', requireAuth, authorize(ROLES.ORGANIZER, ROLES.ADMIN), createEvent);
+```
+
+| Middleware | Archivo | Pregunta que responde | Si falla |
+|---|---|---|---|
+| `requireAuth` | `src/middlewares/auth.middleware.js` | ¿Quién sos? Lee el JWT de la cookie `currentUser` (estrategia `current` de Passport), lo valida y llena `req.user` | `401` |
+| `authorize(...roles)` | `src/middlewares/authorize.middleware.js` | ¿Tu rol puede hacer esto? Compara `req.user.role` con los roles recibidos | `403` |
+
+`requireAuth` busca al usuario en la base en cada request, así que si un admin le cambia el rol a alguien, el cambio aplica en la siguiente request sin volver a loguearse.
+
+### Propiedad de los eventos
+
+`authorize` deja pasar a `organizer` y `admin` para modificar eventos, pero el middleware no sabe de quién es cada evento: para eso hay que buscarlo en la base. Ese chequeo está en `events.service.js`:
+
+- `admin` puede modificar o cancelar cualquier evento.
+- `organizer` solo puede modificar o cancelar eventos donde `organizer` es su propio id; si no, responde `403` con `Solo podés modificar tus propios eventos`.
+- El campo `organizer` se toma siempre del usuario logueado, nunca del body.
+
+### 401 vs 403
+
+| Status | Significa | Cuándo | Respuesta |
+|---|---|---|---|
+| `401 Unauthorized` | **No autenticado**: el servidor no sabe quién sos | Sin cookie, token vencido o manipulado | `{ "status": "error", "message": "No autenticado" }` |
+| `403 Forbidden` | **Sin permiso**: sabe quién sos, pero tu rol (o no ser dueño) no te habilita | `user` creando un evento, `organizer` en una ruta de admin o editando un evento ajeno | `{ "status": "error", "message": "No tenés permisos para realizar esta acción" }` |
+
+Con un 401 tiene sentido volver a loguearse; con un 403 no, porque el problema son los permisos. Los errores esperados (400, 401, 403, 404, 409) nunca se devuelven como `500`: el manejador de errores de `app.js` respeta el status de los errores que lanzan los services y solo responde `500` ante errores inesperados.
+
+### Crear el primer admin
+
+Como el registro no permite elegir rol, el primer admin se crea a mano:
+
+1. Registrá un usuario con `POST /api/sessions/register`.
+2. En MongoDB Atlas (*Browse Collections* → `users`), editá ese documento y cambiá `role` a `admin`.
+3. Logueate con ese usuario. Desde ahí, el admin puede asignar otros roles con la API:
+
+```
+PATCH /api/users/<id>/role
+{ "role": "organizer" }
+```
+
+### Eventos: ejemplo
+
+`POST /api/events` (logueado como organizer o admin):
+
+```json
+{ "title": "Workshop de Node.js", "description": "Intro a Express", "date": "2027-03-15T18:00:00.000Z", "location": "Online", "capacity": 30 }
+```
+
+Response `201`:
+
+```json
+{ "status": "success", "payload": { "id": "6690...", "title": "Workshop de Node.js", "description": "Intro a Express", "date": "2027-03-15T18:00:00.000Z", "location": "Online", "capacity": 30, "status": "published", "organizer": "665f2a..." } }
+```
+
+Validaciones: `title` obligatorio, `date` obligatoria y válida, `capacity` entero mayor a 0 (`400` si no se cumplen). En `PUT` se pueden enviar solo los campos a cambiar.
+
+### Casos probados
+
+| # | Caso | Esperado |
+|---|---|---|
+| 1 | `POST /api/events` con rol `user` | `403` |
+| 2 | `POST /api/events` con rol `organizer` | `201` |
+| 3 | `GET /api/users` con rol `organizer` | `403` |
+| 4 | `GET /api/users` con rol `admin` | `200` |
+| 5 | Cualquier ruta privada sin cookie (`/api/sessions/current`, `POST /api/events`, `GET /api/users`) | `401` |
+| 6 | `organizer` haciendo `PUT /api/events/:id` sobre un evento de otro organizer | `403` |
+| 7 | `admin` haciendo `PUT /api/events/:id` sobre el evento de cualquier organizer | `200` |
 
 ## Registro de usuarios: `POST /api/sessions/register`
 

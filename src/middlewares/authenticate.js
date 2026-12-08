@@ -10,7 +10,7 @@ export const authenticate = (strategy, { onMissing } = {}) => (req, res, next) =
     if (error) return next(error);
     if (!user) {
       let failStatus = info?.status || 401;
-      let message = info?.status ? info.message : 'No autorizado';
+      let message = info?.status ? info.message : 'No autenticado';
 
       if (!info?.status && status === 400 && onMissing) {
         failStatus = onMissing.status;

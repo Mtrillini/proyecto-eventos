@@ -14,10 +14,21 @@ app.use( passport.initialize() )
 
 app.use('/api', apiRouter)
 
-// Errores inesperados: respuesta JSON genérica, sin filtrar detalles internos.
+// Manejo centralizado de errores.
+// - JSON mal formado en el body → 400.
+// - Errores con status 4xx (httpError de los services) → se responde ese status y mensaje.
+// - Cualquier otra cosa → 500 genérico, sin filtrar detalles internos.
 app.use((error, req, res, next) => {
-  console.error(error)
-  res.status(500).json({ status: 'error', message: 'Error interno del servidor' })
-})
+  if (error.type === 'entity.parse.failed') {
+    return res.status(400).json({ status: 'error', message: 'El body no es un JSON válido' });
+  }
+
+  if (error.status >= 400 && error.status < 500) {
+    return res.status(error.status).json({ status: 'error', message: error.message });
+  }
+
+  console.error(error);
+  res.status(500).json({ status: 'error', message: 'Error interno del servidor' });
+});
 
 export default app;

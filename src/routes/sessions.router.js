@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { authenticate } from '../middlewares/authenticate.js';
+import { requireAuth } from '../middlewares/auth.middleware.js';
 import { register, login, current, logout } from '../controllers/sessions.controller.js';
 
 const router = Router();
@@ -14,7 +15,7 @@ router.post(
   authenticate('login', { onMissing: { status: 401, message: 'Credenciales inválidas' } }),
   login
 );
-router.get('/current', authenticate('current'), current);
+router.get('/current', requireAuth, current);
 router.post('/logout', logout);
 
 export default router;
