@@ -16,6 +16,7 @@ Cursos y workshops. Los roles previstos son:
 - Pre-entrega 2: registro seguro de usuarios (`POST /api/sessions/register`) con validación, email normalizado, contraseña hasheada con bcrypt y persistencia en MongoDB.
 - Pre-entrega 3/4: login con JWT en cookie `currentUser` (HttpOnly), `current` y `logout`. Toda la autenticación pasa por estrategias de **Passport.js** centralizadas en `src/config/passport.config.js`.
 - Pre-entrega 5: autorización por roles con middlewares reutilizables, CRUD de eventos protegido, validación de propiedad de eventos y rutas administrativas de usuarios.
+- Pre-entrega 6: entidad `Event` completa (categoría, precio y cuatro estados), consulta por id, cambio de estado con reglas de negocio y listado con filtros, paginación y ordenamiento.
 
 ## Tecnologías
 
@@ -104,7 +105,7 @@ proyecto-eventos/
 │   │   ├── sessions.controller.js
 │   │   └── users.controller.js
 │   ├── services/
-│   │   ├── events.service.js       # validaciones de eventos y propiedad del recurso
+│   │   ├── events.service.js       # reglas de negocio de eventos, filtros y propiedad
 │   │   ├── sessions.service.js
 │   │   └── users.service.js
 │   ├── repositories/
@@ -138,10 +139,11 @@ proyecto-eventos/
 | POST | `/api/sessions/login` | Público | Inicio de sesión, setea cookie `currentUser` | `200`, `401` |
 | POST | `/api/sessions/logout` | Público | Elimina la cookie `currentUser` | `200` |
 | GET | `/api/sessions/current` | Autenticado | Usuario actual | `200`, `401` |
-| GET | `/api/events` | Público | Eventos publicados (no cancelados) | `200` |
+| GET | `/api/events` | Público | Listado con filtros, paginación y orden (por defecto, solo publicados) | `200`, `400` |
+| GET | `/api/events/:id` | Público | Detalle de un evento | `200`, `404` |
 | POST | `/api/events` | organizer, admin | Crea un evento; el organizador es el usuario logueado | `201`, `400`, `401`, `403` |
-| PUT | `/api/events/:id` | organizer (propios), admin (todos) | Modifica un evento | `200`, `400`, `401`, `403`, `404` |
-| PATCH | `/api/events/:id/cancel` | organizer (propios), admin (todos) | Cancela un evento | `200`, `400`, `401`, `403`, `404` |
+| PUT | `/api/events/:id` | organizer (propios), admin (todos) | Modifica los datos de un evento | `200`, `400`, `401`, `403`, `404`, `409` |
+| PATCH | `/api/events/:id/status` | organizer (propios), admin (todos) | Cambia el estado (publicar, cancelar, finalizar) | `200`, `400`, `401`, `403`, `404`, `409` |
 | GET | `/api/users` | admin | Lista todos los usuarios (sin password) | `200`, `401`, `403` |
 | PATCH | `/api/users/:id/role` | admin | Cambia el rol de un usuario | `200`, `400`, `401`, `403`, `404` |
 
@@ -208,7 +210,7 @@ El registro público **no permite** elegir rol: `role` se ignora en el body y to
 
 | Acción | user | organizer | admin |
 |---|:---:|:---:|:---:|
-| Consultar eventos publicados | ✅ | ✅ | ✅ |
+| Consultar eventos (también sin login) | ✅ | ✅ | ✅ |
 | Crear eventos | ❌ | ✅ | ✅ |
 | Modificar/cancelar eventos propios | ❌ | ✅ | ✅ |
 | Modificar/cancelar cualquier evento | ❌ | ❌ | ✅ |
@@ -260,23 +262,7 @@ PATCH /api/users/<id>/role
 { "role": "organizer" }
 ```
 
-### Eventos: ejemplo
-
-`POST /api/events` (logueado como organizer o admin):
-
-```json
-{ "title": "Workshop de Node.js", "description": "Intro a Express", "date": "2027-03-15T18:00:00.000Z", "location": "Online", "capacity": 30 }
-```
-
-Response `201`:
-
-```json
-{ "status": "success", "payload": { "id": "6690...", "title": "Workshop de Node.js", "description": "Intro a Express", "date": "2027-03-15T18:00:00.000Z", "location": "Online", "capacity": 30, "status": "published", "organizer": "665f2a..." } }
-```
-
-Validaciones: `title` obligatorio, `date` obligatoria y válida, `capacity` entero mayor a 0 (`400` si no se cumplen). En `PUT` se pueden enviar solo los campos a cambiar.
-
-### Casos probados
+### Casos de prueba de roles
 
 | # | Caso | Esperado |
 |---|---|---|
@@ -287,6 +273,117 @@ Validaciones: `title` obligatorio, `date` obligatoria y válida, `capacity` ente
 | 5 | Cualquier ruta privada sin cookie (`/api/sessions/current`, `POST /api/events`, `GET /api/users`) | `401` |
 | 6 | `organizer` haciendo `PUT /api/events/:id` sobre un evento de otro organizer | `403` |
 | 7 | `admin` haciendo `PUT /api/events/:id` sobre el evento de cualquier organizer | `200` |
+
+## Eventos
+
+### Modelo `Event`
+
+| Campo | Tipo | Reglas |
+|---|---|---|
+| `title`, `description`, `location` | string | Obligatorios |
+| `category` | string | Obligatorio. Se guarda en minúsculas |
+| `date` | fecha ISO | Obligatoria y futura |
+| `capacity` | número entero | Obligatorio, mayor a 0 |
+| `price` | número | Mayor o igual a 0. Si no se envía, `0` (gratuito) |
+| `status` | string | `draft` (por defecto), `published`, `cancelled` o `finished` |
+| `organizer` | ObjectId → `User` | Referencia al usuario logueado que lo creó. Si viene en el body, se ignora |
+
+### Crear: `POST /api/events`
+
+```json
+{
+  "title": "Workshop de Node.js",
+  "description": "Intro a Express",
+  "category": "workshop",
+  "date": "2027-03-15T18:00:00.000Z",
+  "location": "Online",
+  "capacity": 30,
+  "price": 15000,
+  "status": "published"
+}
+```
+
+Response `201`:
+
+```json
+{
+  "status": "success",
+  "payload": {
+    "id": "6690...",
+    "title": "Workshop de Node.js",
+    "description": "Intro a Express",
+    "category": "workshop",
+    "date": "2027-03-15T18:00:00.000Z",
+    "location": "Online",
+    "capacity": 30,
+    "price": 15000,
+    "status": "published",
+    "organizer": "665f2a..."
+  }
+}
+```
+
+En `PUT /api/events/:id` se pueden enviar solo los campos a cambiar.
+
+### Listar: `GET /api/events`
+
+Todos los parámetros son opcionales y se pueden combinar.
+
+| Parámetro | Qué hace | Ejemplo |
+|---|---|---|
+| `status` | Filtra por estado. Sin este parámetro devuelve solo `published` | `status=cancelled` |
+| `category` | Categoría exacta, sin distinguir mayúsculas | `category=workshop` |
+| `location` | Ubicación que contenga el texto, sin distinguir mayúsculas | `location=buenos` |
+| `dateFrom` | Eventos desde esa fecha | `dateFrom=2027-03-01` |
+| `dateTo` | Eventos hasta esa fecha, con el día incluido (UTC) | `dateTo=2027-03-31` |
+| `page` | Página, desde 1. Por defecto `1` | `page=2` |
+| `limit` | Eventos por página. Por defecto `10`, máximo `100` | `limit=5` |
+| `sort` | `date` (por defecto), `price`, `title`, `capacity` o `createdAt`. Con `-` adelante, descendente | `sort=-price` |
+
+`GET /api/events?status=published&category=workshop&page=2&limit=5`:
+
+```json
+{ "status": "success", "data": [], "page": 2, "limit": 5, "total": 3, "totalPages": 1 }
+```
+
+`total` cuenta todos los eventos que cumplen el filtro, no solo los de la página. Un parámetro inválido responde `400`.
+
+### Estados: `PATCH /api/events/:id/status`
+
+Body: `{ "status": "cancelled" }`
+
+| Desde | Puede pasar a |
+|---|---|
+| `draft` | `published`, `cancelled` |
+| `published` | `cancelled`, `finished` |
+| `cancelled` | Ninguno (estado final) |
+| `finished` | Ninguno (estado final) |
+
+### Reglas de negocio
+
+Se validan en `src/services/events.service.js`:
+
+- La fecha no puede ser pasada, ni al crear ni al modificar (`400`).
+- `capacity` debe ser mayor a 0 y `price` no puede ser negativo (`400`).
+- Un evento nuevo solo puede crearse como `draft` o `published` (`400`).
+- El estado no se cambia con `PUT`, solo con `PATCH /:id/status` (`400`).
+- Un evento cancelado o finalizado no se puede modificar ni volver a publicar, tampoco siendo admin (`409`).
+- No se puede publicar un borrador cuya fecha ya pasó (`409`).
+- Los eventos nunca se eliminan de la base: cancelar es pasar el estado a `cancelled`.
+
+### Casos de prueba de eventos
+
+| # | Caso | Esperado |
+|---|---|---|
+| 1 | Crear evento con rol `user` | `403` |
+| 2 | Crear evento con fecha pasada | `400` |
+| 3 | Crear evento con `capacity: 0` | `400` |
+| 4 | `organizer` modifica un evento propio | `200` |
+| 5 | `organizer` modifica un evento ajeno | `403` |
+| 6 | `admin` modifica un evento de otro organizador | `200` |
+| 7 | Cambiar el estado de un evento cancelado | `409` |
+| 8 | `GET /api/events?status=published&category=workshop&page=2&limit=5` | `200` con `data`, `page`, `limit`, `total` y `totalPages` |
+| 9 | Consultar un evento inexistente | `404` |
 
 ## Registro de usuarios: `POST /api/sessions/register`
 
